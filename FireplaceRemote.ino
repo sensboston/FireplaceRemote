@@ -7,6 +7,8 @@
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <time.h>
+#include "StatusLed.h"
+#include "WifiKeeper.h"
 
 // ========================================
 // CONFIGURATION CONSTANTS
@@ -33,6 +35,23 @@ const float ESP32_HEAT_C = 4.1;             // Internal heat value produced by E
 // Temperature reading intervals
 const unsigned long TEMP_READ_INTERVAL = 500;           // Read sensor 2 times per second
 const unsigned long WEATHER_UPDATE_INTERVAL = 1800000;  // Update weather every 30 min
+const unsigned long WEATHER_RETRY_INTERVAL = 300000;    // Retry in 5 min after a failure
+
+// WiFi
+const char* HOSTNAME = "fireplace";
+const char* PORTAL_AP_NAME = "FireplaceRemote";
+const uint16_t PORTAL_TIMEOUT_SEC = 300;
+// BOOT button at runtime, action on release:
+//   hold 3..10 s (LED blinks fast) -> config portal
+//   hold >= 10 s (LED solid)       -> factory reset (WiFi, thermostat and network settings)
+const unsigned long PORTAL_BUTTON_HOLD_MS = 3000;
+const unsigned long FACTORY_RESET_HOLD_MS = 10000;
+
+// Network address: DHCP by default. A static IP can be set in the config portal
+// (IP / gateway / subnet / DNS fields) or with POST /network, and is kept in NVS.
+// Useful behind a repeater that rewrites client MACs (TP-Link extenders do): the router
+// then cannot reserve a DHCP address for the device. Use an address outside the DHCP pool.
+const IPAddress FALLBACK_DNS2(8, 8, 8, 8);
 
 // Thermostat defaults
 const float DEFAULT_TARGET_TEMP = 72.0;             // Default target temperature (°F)
@@ -124,7 +143,8 @@ unsigned long lastTempRead = 0;
 
 // Weather tracking
 float outdoorTempF = 999.0; // 999 = unknown
-unsigned long lastWeatherUpdate = 0;
+unsigned long nextWeatherUpdate = 0;
+bool weatherDue = false;
 
 // Thermostat state
 bool thermostatEnabled = false;
@@ -142,25 +162,38 @@ unsigned long manualOverrideUntil = 0; // Timestamp when manual override expires
 // Time tracking
 struct tm timeinfo;
 
-// WiFi reconnection tracking
-unsigned long wifiDisconnectedTime = 0;
-const unsigned long WIFI_RECONNECT_INTERVAL = 30000; // Try to reconnect every 30 seconds
-bool wifiReconnecting = false;
+// Deferred actions requested from web handlers (async_tcp task must not block)
+volatile bool resetWifiRequested = false;
+volatile bool portalRequested = false;
+volatile bool restartRequested = false;
+
+// Static IP config (0.0.0.0 = DHCP)
+IPAddress netIp, netGateway, netSubnet, netDns;
+
+// BOOT button hold tracking
+unsigned long bootButtonDownSince = 0;
+bool bootButtonDown = false;
+bool bootButtonArmed = false;  // set once the button is seen released (ignores a stuck/held pin)
 
 // ========================================
 // FUNCTION PROTOTYPES
 // ========================================
 void readTemperature();
 float getFilteredTemperature();
-void updateOutdoorWeather();
+bool updateOutdoorWeather();
+bool timeIsValid();
 void sendIRCommand(uint8_t button);
 void thermostatLogic();
 bool isInSchedule();
 void loadSettings();
 void saveSettings();
 void saveFireplaceState();
-void WiFiEvent(WiFiEvent_t event);
-void handleWiFiReconnection();
+void onWiFiOnline();
+void handleBootButton();
+void factoryReset();
+void rebootIntoPortal();
+void loadNetConfig();
+bool saveNetConfig(const String& ip, const String& gw, const String& sn, const String& dns);
 
 // ========================================
 // HTML PAGE WITH PWA SUPPORT
@@ -227,18 +260,21 @@ float getFilteredTemperature()
 // WEATHER FUNCTIONS
 // ========================================
 
-void updateOutdoorWeather()
+bool updateOutdoorWeather()
 {
-    if (WiFi.status() != WL_CONNECTED) {
+    if (!WifiKeeper::online()) {
         Serial.println("WiFi not connected, skipping weather update");
-        return;
+        return false;
     }
-    
+
     HTTPClient http;
+    http.setConnectTimeout(4000);
+    http.setTimeout(5000);
     http.begin(WEATHER_API_URL);
-    
+
     int httpCode = http.GET();
-    
+    bool ok = false;
+
     if (httpCode == 200) {
         String payload = http.getString();
         
@@ -247,6 +283,7 @@ void updateOutdoorWeather()
         
         if (!error) {
             outdoorTempF = doc["main"]["temp"].as<float>();
+            ok = true;
             Serial.print("Outdoor temperature: ");
             Serial.print(outdoorTempF, 1);
             Serial.println(" °F");
@@ -257,8 +294,18 @@ void updateOutdoorWeather()
         Serial.print("Weather API error: ");
         Serial.println(httpCode);
     }
-    
+
     http.end();
+    return ok;
+}
+
+// ========================================
+// TIME
+// ========================================
+
+bool timeIsValid()
+{
+    return time(nullptr) > 1700000000;  // NTP synced (system time also survives soft reboots)
 }
 
 // ========================================
@@ -305,6 +352,7 @@ void sendIRCommand(uint8_t button)
     Serial.print("IR: ");
     Serial.println(buttonName);
 
+    StatusLed::flash(300);
     IrSender.sendRaw(rawData, length, 38);
 
     Serial.println("IR: Done");
@@ -316,7 +364,7 @@ void sendIRCommand(uint8_t button)
 
 bool isInSchedule()
 {
-    if (!getLocalTime(&timeinfo)) {
+    if (!getLocalTime(&timeinfo, 10)) {  // default timeout would block for 5 s
         return false;
     }
     
@@ -352,6 +400,12 @@ void thermostatLogic()
     } else if (manualOverrideUntil > 0) {
         Serial.println("Manual override expired - auto control resumed");
         manualOverrideUntil = 0;
+    }
+
+    // Without valid time the schedule is unknown: keep the current state
+    // instead of turning the fireplace off as "outside schedule"
+    if (!timeIsValid()) {
+        return;
     }
 
     // Check outdoor temperature threshold
@@ -457,49 +511,111 @@ void saveFireplaceState()
 }
 
 // ========================================
-// WIFI RECONNECTION FUNCTIONS
+// WIFI FUNCTIONS
 // ========================================
 
-void WiFiEvent(WiFiEvent_t event)
+// Called by WifiKeeper from loop() every time the connection is (re)established
+void onWiFiOnline()
 {
-    switch (event) {
-        case ARDUINO_EVENT_WIFI_STA_GOT_IP:
-            Serial.print("WiFi connected! IP: ");
-            Serial.println(WiFi.localIP());
-            wifiReconnecting = false;
-            wifiDisconnectedTime = 0;
-
-            // Resync time after reconnection
-            configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET_SEC, NTP_SERVER);
-
-            // Update weather after reconnection
-            updateOutdoorWeather();
-            break;
-
-        case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
-            Serial.println("WiFi connection lost!");
-            if (!wifiReconnecting) {
-                wifiDisconnectedTime = millis();
-                wifiReconnecting = true;
-                Serial.println("Will attempt to reconnect...");
-            }
-            break;
-
-        default:
-            break;
-    }
+    configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET_SEC, NTP_SERVER);
+    weatherDue = true;
 }
 
-void handleWiFiReconnection()
+void loadNetConfig()
 {
-    if (wifiReconnecting && WiFi.status() != WL_CONNECTED) {
-        unsigned long currentTime = millis();
+    preferences.begin(PREFS_NAMESPACE, true);
+    netIp      = IPAddress(preferences.getUInt("netIp", 0));
+    netGateway = IPAddress(preferences.getUInt("netGw", 0));
+    netSubnet  = IPAddress(preferences.getUInt("netSn", 0));
+    netDns     = IPAddress(preferences.getUInt("netDns", 0));
+    preferences.end();
+}
 
-        // Check if enough time has passed since last reconnection attempt
-        if (currentTime - wifiDisconnectedTime >= WIFI_RECONNECT_INTERVAL) {
-            Serial.println("Attempting WiFi reconnection...");
-            WiFi.reconnect();
-            wifiDisconnectedTime = currentTime; // Reset timer for next attempt
+// Empty or invalid ip -> DHCP. Missing gateway/subnet/dns are derived from ip (x.x.x.1, /24).
+bool saveNetConfig(const String& ip, const String& gw, const String& sn, const String& dns)
+{
+    IPAddress a, g, m, d;
+    bool isStatic = ip.length() > 0 && a.fromString(ip) && a != IPAddress(0, 0, 0, 0);
+    if (isStatic) {
+        if (!g.fromString(gw)) g = IPAddress(a[0], a[1], a[2], 1);
+        if (!m.fromString(sn)) m = IPAddress(255, 255, 255, 0);
+        if (!d.fromString(dns)) d = g;
+    } else {
+        a = g = m = d = IPAddress(0, 0, 0, 0);
+    }
+
+    preferences.begin(PREFS_NAMESPACE, false);
+    preferences.putUInt("netIp", (uint32_t)a);
+    preferences.putUInt("netGw", (uint32_t)g);
+    preferences.putUInt("netSn", (uint32_t)m);
+    preferences.putUInt("netDns", (uint32_t)d);
+    preferences.end();
+
+    netIp = a; netGateway = g; netSubnet = m; netDns = d;
+    Serial.printf("Network config saved: %s\n", isStatic ? a.toString().c_str() : "DHCP");
+    return isStatic;
+}
+
+// Config portal is started on the next boot, before the web server takes port 80
+void rebootIntoPortal()
+{
+    preferences.begin(PREFS_NAMESPACE, false);
+    preferences.putBool("portal", true);
+    preferences.end();
+    Serial.println("Rebooting into config portal...");
+    delay(500);
+    ESP.restart();
+}
+
+void factoryReset()
+{
+    Serial.println("\n*** FACTORY RESET ***");
+
+    preferences.begin(PREFS_NAMESPACE, false);
+    preferences.clear();
+    preferences.end();
+
+    WiFiManager wifiManager;
+    wifiManager.resetSettings();
+
+    Serial.println("Reset complete - restarting...");
+    delay(1000);
+    ESP.restart();
+}
+
+// Not checked at boot: holding GPIO0 low during reset puts the ESP32 into the ROM
+// download mode, so the firmware would not even start.
+void handleBootButton()
+{
+    bool pressed = digitalRead(BOOT_BUTTON_PIN) == LOW;
+
+    if (!bootButtonArmed) {
+        bootButtonArmed = !pressed;
+        return;
+    }
+
+    if (pressed) {
+        if (!bootButtonDown) {
+            bootButtonDown = true;
+            bootButtonDownSince = millis();
+        }
+        unsigned long held = millis() - bootButtonDownSince;
+        if (held >= FACTORY_RESET_HOLD_MS) {
+            StatusLed::setOverride(LedMode::Solid);
+        } else if (held >= PORTAL_BUTTON_HOLD_MS) {
+            StatusLed::setOverride(LedMode::Portal);
+        }
+        return;
+    }
+
+    if (bootButtonDown) {
+        bootButtonDown = false;
+        unsigned long held = millis() - bootButtonDownSince;
+        StatusLed::clearOverride();
+        if (held >= FACTORY_RESET_HOLD_MS) {
+            factoryReset();
+        } else if (held >= PORTAL_BUTTON_HOLD_MS) {
+            rebootIntoPortal();
         }
     }
 }
@@ -512,25 +628,12 @@ void setup()
 {
     Serial.begin(115200);
     Serial.println("\n=== Fireplace Remote Control ===");
+    Serial.printf("Reset reason: %d\n", (int)esp_reset_reason());
 
-    // Check if BOOT button is pressed for factory reset
+    StatusLed::begin();
+    StatusLed::set(LedMode::Connecting);
+
     pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
-    delay(100);
-
-    if (digitalRead(BOOT_BUTTON_PIN) == LOW) {
-        Serial.println("\n*** FACTORY RESET ***");
-        
-        preferences.begin(PREFS_NAMESPACE, false);
-        preferences.clear();
-        preferences.end();
-        
-        WiFiManager wifiManager;
-        wifiManager.resetSettings();
-        
-        Serial.println("Reset complete - restarting...");
-        delay(2000);
-        ESP.restart();
-    }
 
     // Initialize
     for (uint8_t i = 0; i < TEMP_SAMPLES; i++) {
@@ -542,33 +645,60 @@ void setup()
     
     loadSettings();
 
-    // Register WiFi event handler for automatic reconnection
-    WiFi.onEvent(WiFiEvent);
+    // ---- WiFi ----
+    // The config portal is opened only when there are no saved credentials or it was
+    // requested explicitly. If the AP is merely unavailable (repeater rebooting after a
+    // power outage), the device boots normally and WifiKeeper keeps trying in background.
+    WiFi.setHostname(HOSTNAME);
+    WiFi.mode(WIFI_STA);
+
+    loadNetConfig();
 
     WiFiManager wifiManager;
-    wifiManager.setConfigPortalTimeout(180);
+    wifiManager.setConfigPortalTimeout(PORTAL_TIMEOUT_SEC);
+    wifiManager.setHostname(HOSTNAME);
 
-    if (!wifiManager.autoConnect("FireplaceRemote")) {
-        Serial.println("WiFi timeout - restarting");
-        delay(3000);
-        ESP.restart();
+    // Static IP fields in the portal, prefilled with the saved values (empty = DHCP).
+    // WiFiManager does not persist them, so they are captured from the form here.
+    wifiManager.setShowStaticFields(true);
+    wifiManager.setShowDnsFields(true);
+    if (netIp != IPAddress(0, 0, 0, 0)) {
+        wifiManager.setSTAStaticIPConfig(netIp, netGateway, netSubnet, netDns);
+    }
+    wifiManager.setPreSaveConfigCallback([&wifiManager]() {
+        saveNetConfig(wifiManager.server->arg("ip"), wifiManager.server->arg("gw"),
+                      wifiManager.server->arg("sn"), wifiManager.server->arg("dns"));
+    });
+
+    preferences.begin(PREFS_NAMESPACE, false);
+    bool portalRequestedAtBoot = preferences.getBool("portal", false);
+    if (portalRequestedAtBoot) preferences.remove("portal");
+    preferences.end();
+
+    if (portalRequestedAtBoot || !wifiManager.getWiFiIsSaved()) {
+        Serial.println("Starting config portal");
+        StatusLed::set(LedMode::Portal);
+        if (!wifiManager.startConfigPortal(PORTAL_AP_NAME)) {
+            Serial.println("Config portal timeout");
+            if (!wifiManager.getWiFiIsSaved()) {
+                delay(1000);
+                ESP.restart();  // still nothing to connect to
+            }
+        }
+        WiFi.mode(WIFI_STA);
     }
 
-    Serial.print("WiFi connected: ");
-    Serial.println(WiFi.localIP());
-    
-    configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET_SEC, NTP_SERVER);
-    
-    int retries = 0;
-    while (!getLocalTime(&timeinfo) && retries < 10) {
-        delay(1000);
-        retries++;
+    if (netIp != IPAddress(0, 0, 0, 0)) {
+        WifiKeeper::setStaticIp(netIp, netGateway, netSubnet, netDns, FALLBACK_DNS2);
     }
-    
-    IrSender.begin(IR_SEND_PIN, ENABLE_LED_FEEDBACK);
+    WifiKeeper::begin(wifiManager.getWiFiSSID(), wifiManager.getWiFiPass(), onWiFiOnline);
+
+    // 2nd argument is the feedback LED *pin*, not a flag (false/true would mean GPIO0/GPIO1).
+    // Default pin = LED_BUILTIN, which is not defined for ESP32 DevKit -> no IR feedback;
+    // the status LED is flashed by sendIRCommand() instead.
+    IrSender.begin(IR_SEND_PIN, USE_DEFAULT_FEEDBACK_LED_PIN);
     Serial.println("IR ready");
-    
-    updateOutdoorWeather();
+
     readTemperature();
     
     // Web server routes
@@ -675,18 +805,50 @@ void setup()
 
     server.on("/resetwifi", HTTP_POST, [](AsyncWebServerRequest *request){
         request->send(200, "text/plain", "Resetting...");
-        delay(1000);
-        
-        WiFiManager wifiManager;
-        wifiManager.resetSettings();
-        delay(500);
-        ESP.restart();
+        resetWifiRequested = true;  // handled in loop() after the response is sent
     });
 
+    server.on("/portal", HTTP_POST, [](AsyncWebServerRequest *request){
+        request->send(200, "text/plain", "Starting config portal...");
+        portalRequested = true;
+    });
+
+    // {"ip":"192.168.1.13","gateway":"192.168.1.1","subnet":"255.255.255.0","dns":"192.168.1.1"}
+    // {"ip":""} -> DHCP. Applied after restart.
+    server.on("/network", HTTP_POST, [](AsyncWebServerRequest *request){}, NULL,
+    [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total){
+        StaticJsonDocument<256> doc;
+        if (deserializeJson(doc, data, len)) {
+            request->send(400, "text/plain", "Invalid JSON");
+            return;
+        }
+        bool isStatic = saveNetConfig(doc["ip"] | "", doc["gateway"] | "", doc["subnet"] | "", doc["dns"] | "");
+        request->send(200, "text/plain", isStatic ? "Static IP saved, restarting" : "DHCP saved, restarting");
+        restartRequested = true;
+    });
+
+    server.on("/status", HTTP_GET, [](AsyncWebServerRequest *request){
+        unsigned long now = millis();
+        String json = "{\"uptime\":" + String(now / 1000) +
+                      ",\"online\":" + String(WifiKeeper::online() ? "true" : "false") +
+                      ",\"onlineFor\":" + String(WifiKeeper::onlineSince ? (now - WifiKeeper::onlineSince) / 1000 : 0) +
+                      ",\"ssid\":\"" + WiFi.SSID() + "\"" +
+                      ",\"bssid\":\"" + WiFi.BSSIDstr() + "\"" +
+                      ",\"rssi\":" + String(WiFi.RSSI()) +
+                      ",\"ip\":\"" + WiFi.localIP().toString() + "\"" +
+                      ",\"gateway\":\"" + WiFi.gatewayIP().toString() + "\"" +
+                      ",\"staticIp\":" + String(netIp != IPAddress(0, 0, 0, 0) ? "true" : "false") +
+                      ",\"reconnects\":" + String(WifiKeeper::reconnectCount) +
+                      ",\"lastReason\":" + String(WifiKeeper::lastDisconnectReason) +
+                      ",\"resetReason\":" + String((int)esp_reset_reason()) +
+                      ",\"timeValid\":" + String(timeIsValid() ? "true" : "false") +
+                      ",\"freeHeap\":" + String(ESP.getFreeHeap()) + "}";
+        request->send(200, "application/json", json);
+    });
+
+    // AsyncWebServer binds to all interfaces, so it can start before WiFi is up
     server.begin();
     Serial.println("=== Server started ===");
-    Serial.print("URL: http://");
-    Serial.println(WiFi.localIP());
 }
 
 // ========================================
@@ -695,10 +857,28 @@ void setup()
 
 void loop()
 {
-    unsigned long currentMillis = millis();
+    WifiKeeper::loop();
+    handleBootButton();
 
-    // Handle WiFi reconnection if needed
-    handleWiFiReconnection();
+    if (resetWifiRequested) {
+        delay(500);  // let the HTTP response go out
+        WiFiManager wifiManager;
+        wifiManager.resetSettings();
+        delay(500);
+        ESP.restart();
+    }
+
+    if (restartRequested) {
+        delay(500);
+        ESP.restart();
+    }
+
+    if (portalRequested) {
+        delay(500);
+        rebootIntoPortal();
+    }
+
+    unsigned long currentMillis = millis();
 
     if (currentMillis - lastTempRead >= TEMP_READ_INTERVAL) {
         lastTempRead = currentMillis;
@@ -706,8 +886,9 @@ void loop()
         thermostatLogic();
     }
 
-    if (currentMillis - lastWeatherUpdate >= WEATHER_UPDATE_INTERVAL) {
-        lastWeatherUpdate = currentMillis;
-        updateOutdoorWeather();
+    if (WifiKeeper::online() && (weatherDue || (long)(currentMillis - nextWeatherUpdate) >= 0)) {
+        weatherDue = false;
+        bool ok = updateOutdoorWeather();
+        nextWeatherUpdate = millis() + (ok ? WEATHER_UPDATE_INTERVAL : WEATHER_RETRY_INTERVAL);
     }
 }

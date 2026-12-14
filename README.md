@@ -23,9 +23,13 @@ _Production device_
 - **WiFi Control**: Web-based Progressive Web App (PWA) for mobile devices
   - Instant data loading on connection (no initial HTTP requests)
   - Real-time temperature and time display
-- **WiFi Resilience**: Automatic reconnection after network outages or power loss
-  - Event-driven reconnection monitoring
+- **WiFi Resilience**: Automatic recovery after network outages, repeater/router reboots or power loss
+  - Reconnection with backoff and periodic full radio restart
+  - Gateway ping detects "connected but dead" links and rejoins
+  - Boots and keeps retrying in background when the AP is not up yet (no config portal loop)
   - Auto-resync time and weather after reconnection
+- **Static IP (optional)**: Set in the config portal or via `POST /network`; DHCP by default
+- **Status LED**: Network state on the on-board LED (GPIO 2), no extra hardware
 - **IR Transmission**: Controls Duraflame electric fireplace via infrared signals
 - **Temperature Monitoring**: Real-time indoor temperature sensing with Dallas DS18B20 sensor
 - **Smart Thermostat**: Automatic temperature control with scheduling
@@ -40,7 +44,7 @@ _Production device_
   - Configurable temperature hysteresis
   - Outdoor temperature threshold
   - WiFi reset functionality
-- **Factory Reset**: Hardware reset via built-in BOOT button
+- **BOOT Button**: Hold 3 s for config portal, 10 s for factory reset (LED countdown)
 - **Mobile-Optimized UI**: No hover effects, touch-friendly buttons
 
 ## Hardware Requirements
@@ -63,7 +67,8 @@ _Production device_
 | DS18B20 VCC | 3.3V | |
 | DS18B20 GND | GND | |
 | DS18B20 Data | GPIO 4 | 4.7kΩ pull-up to 3.3V |
-| BOOT Button | GPIO 0 | Built-in (for factory reset) |
+| BOOT Button | GPIO 0 | Built-in (config portal / factory reset) |
+| Status LED | GPIO 2 | Built-in blue LED on most DevKit boards |
 
 ### DS18B20 Wiring
 
@@ -134,7 +139,8 @@ Install via Arduino Library Manager or PlatformIO:
    - Connect to this AP with your phone/computer
    - Browser will open configuration page automatically
    - Select your WiFi network and enter password
-   - ESP32 will restart and connect to your WiFi
+   - Optionally fill in static IP / gateway / subnet / DNS (leave IP empty for DHCP)
+   - ESP32 will connect to your WiFi
 
 ## Usage
 
@@ -166,18 +172,43 @@ Install via Arduino Library Manager or PlatformIO:
    - **Outdoor Temperature Threshold**: Don't run fireplace when outdoor temp exceeds this (30-80°F)
    - **Reset WiFi Settings**: Factory reset WiFi configuration
 
-### Factory Reset
+### Status LED
 
-To perform complete factory reset:
+| LED | Meaning |
+|-----|---------|
+| Short flash every 5 s | Online, gateway reachable |
+| Blinking 1 Hz | WiFi link down, reconnecting |
+| Double flash every 2 s | Associated, but gateway does not answer |
+| Fast blinking | Config portal (`FireplaceRemote` AP) is active |
+| On for 0.3 s | IR command sent |
 
-1. Disconnect power from ESP32
-2. Press and hold **BOOT** button (GPIO 0)
-3. Connect power while holding BOOT
-4. Wait 2 seconds, then release
-5. ESP32 will:
-   - Clear all stored settings
-   - Reset WiFi configuration
-   - Restart in AP mode
+### BOOT Button
+
+Press and hold **BOOT** (GPIO 0) while the device is running; the action happens on release:
+
+- **3–10 s** (LED blinks fast): reboot into the config portal. WiFi credentials are kept;
+  if nothing is changed, the device returns to normal operation after the portal timeout (5 min).
+- **10 s or more** (LED on steadily): factory reset — WiFi credentials, thermostat and network
+  settings are erased, the device restarts in AP mode.
+
+Do not hold BOOT while powering up or pressing EN: GPIO 0 low at reset puts the ESP32 into
+the ROM download mode and the firmware does not start.
+
+### Static IP
+
+Recommended when the device is behind a WiFi repeater/extender that rewrites client MAC
+addresses (most TP-Link extenders do): the router then cannot reserve a DHCP address for it,
+and the address may change after an outage. Choose an address outside the router's DHCP pool.
+
+Set it in the config portal, or over HTTP:
+
+```bash
+curl -X POST -H "Content-Type: application/json" \
+     -d '{"ip":"192.168.1.13","gateway":"192.168.1.1","subnet":"255.255.255.0","dns":"192.168.1.1"}' \
+     http://<current-ip>/network
+```
+
+`{"ip":""}` switches back to DHCP. The device restarts to apply the change.
 
 ### API Endpoints
 
@@ -190,17 +221,26 @@ The web server exposes these REST endpoints:
 - `POST /advanced` - Save advanced settings (JSON body)
 - `GET /cmd?button=[1-4]` - Send IR command (1=Power, 2=Hot+, 3=Hot-, 4=Air)
 - `POST /resetwifi` - Reset WiFi settings and restart
+- `POST /portal` - Restart into the config portal (credentials are kept)
+- `POST /network` - Set static IP or DHCP (JSON body, see above)
+- `GET /status` - WiFi/diagnostic info: RSSI, BSSID, reconnect count, last disconnect reason, uptime (JSON)
 
 ## Technical Details
 
 ### WiFi Reconnection
 
-The system uses ESP32 WiFi Events for robust connection management:
+Connection supervision lives in `WifiKeeper.h`; the core's own auto-reconnect is disabled
+because it silently gives up on some disconnect reasons.
 
-- **Event-Driven**: `ARDUINO_EVENT_WIFI_STA_DISCONNECTED` triggers automatic reconnection
-- **Retry Interval**: Attempts reconnection every 30 seconds during outages
-- **Post-Reconnect**: Automatically resyncs NTP time and updates weather data
-- **Handles**: Power outages, router restarts, network blackouts
+- **Link down**: `WiFi.begin()` retries after 2, 5, 10, 20, 40, 60, 60... s; every 4th attempt
+  restarts the WiFi radio; no link for 20 min -> reboot
+- **Link up**: gateway is pinged every 30 s; 4 failures in a row (after it has answered before)
+  -> the association is dropped and re-established; no gateway for 30 min -> reboot
+- **Modem sleep disabled**: avoids missed beacons with repeaters
+- **Event handlers only set flags**: network I/O (NTP, weather) runs in `loop()`
+- **Post-Reconnect**: resyncs NTP time and updates weather data
+- **Thermostat without time**: if NTP has not synced, the current fireplace state is kept
+  (system time survives soft reboots)
 
 ### Instant Data Loading
 
@@ -258,6 +298,7 @@ Settings stored in ESP32 NVS (Non-Volatile Storage):
 - Temperature hysteresis
 - Outdoor temperature threshold
 - Fireplace on/off state
+- Static IP configuration (if set)
 
 ## Troubleshooting
 
