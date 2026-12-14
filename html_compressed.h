@@ -719,6 +719,7 @@ return (c * 9 / 5) + 32;
 }
 const toggleUnits = () =>{
 useCelsius = document.getElementById('unitToggle').checked;
+localStorage.setItem('units', useCelsius ? 'C' : 'F');
 const currentValue = document.getElementById('targetTemp').value;
 populateTempSelect();
 document.getElementById('targetTemp').value = currentValue;
@@ -826,6 +827,10 @@ localStorage.setItem('theme', 'light');
 const savedTheme = localStorage.getItem('theme');
 if (savedTheme === 'dark'){
 document.getElementById('themeToggle').checked = true;
+}
+if (localStorage.getItem('units') === 'C'){
+useCelsius = true;
+document.getElementById('unitToggle').checked = true;
 }
 initializeDropdowns();
 populateTempSelect();

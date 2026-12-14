@@ -798,6 +798,7 @@ const char index_html[] PROGMEM = R"HTMLPAGE(
     // Toggle temperature units
     const toggleUnits = () => {
       useCelsius = document.getElementById('unitToggle').checked;
+      localStorage.setItem('units', useCelsius ? 'C' : 'F');
       const currentValue = document.getElementById('targetTemp').value;
       populateTempSelect();
       document.getElementById('targetTemp').value = currentValue;
@@ -937,6 +938,11 @@ const char index_html[] PROGMEM = R"HTMLPAGE(
     }
 
     // Initialize
+    // Restore temperature units before dropdowns and values are filled
+    if (localStorage.getItem('units') === 'C') {
+      useCelsius = true;
+      document.getElementById('unitToggle').checked = true;
+    }
     initializeDropdowns();
     populateTempSelect();
     loadSettings();
